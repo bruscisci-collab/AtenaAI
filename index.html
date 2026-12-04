@@ -2,21 +2,13 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-  <link rel="manifest" href="./manifest.json">
-<meta name="theme-color" content="#000000">
-<meta name="mobile-web-app-capable" content="yes">
-
-<script>
-if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./service-worker.js")
-      .catch(error => console.log("Erro:", error));
-  });
-}
-</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>ATENAI</title>
+
+<link rel="manifest" href="./manifest.json">
+<meta name="theme-color" content="#020202">
+<meta name="mobile-web-app-capable" content="yes">
 
 <style>
 * {
@@ -73,14 +65,15 @@ canvas {
 
 .status {
   position: fixed;
-  bottom: 25px;
+  bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
   color: #a98548;
   font-size: 9px;
   letter-spacing: 4px;
-  z-index: 10;
+  z-index: 20;
   pointer-events: none;
+  white-space: nowrap;
 }
 
 .scanlines {
@@ -96,6 +89,53 @@ canvas {
     rgba(255,190,80,.12) 4px
   );
 }
+
+/* MICROFONE */
+
+.voice-button {
+  position: fixed;
+  z-index: 30;
+  bottom: 65px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 65px;
+  height: 65px;
+  border-radius: 50%;
+  border: 1px solid rgba(245,213,138,.8);
+  background: rgba(15,12,7,.85);
+  color: #f5d58a;
+  font-size: 25px;
+  cursor: pointer;
+  box-shadow: 0 0 20px rgba(210,160,70,.2);
+  transition: .25s;
+}
+
+.voice-button:active {
+  transform: translateX(-50%) scale(.92);
+}
+
+.voice-button.listening {
+  background: rgba(145,95,25,.35);
+  box-shadow: 0 0 30px rgba(255,190,80,.65);
+  animation: pulse 1.3s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 10px rgba(255,190,80,.3); }
+  50% { box-shadow: 0 0 35px rgba(255,190,80,.8); }
+}
+
+.voice-hint {
+  position: fixed;
+  z-index: 20;
+  bottom: 137px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: #b99555;
+  font-size: 9px;
+  letter-spacing: 3px;
+  white-space: nowrap;
+}
 </style>
 </head>
 
@@ -108,12 +148,15 @@ canvas {
 
 <canvas id="atenai"></canvas>
 <div class="scanlines"></div>
+
+<div class="voice-hint" id="voiceHint">TOQUE PARA FALAR</div>
+<button class="voice-button" id="voiceButton" aria-label="Falar com AtenAI">🎙</button>
+
 <div class="status" id="status">SYSTEM ONLINE</div>
 
 <script>
-
 // ======================================
-// COLOQUE AQUI O LINK DA IMAGEM DA ATENAI
+// IMAGEM DA ATENAI
 // ======================================
 
 const IMAGE_URL = "https://i.pinimg.com/736x/02/43/fb/0243fb0734c4ac81a8ebd712375fc995.jpg";
@@ -133,6 +176,8 @@ const ctx = canvas.getContext("2d", {
 });
 
 const statusText = document.getElementById("status");
+const voiceButton = document.getElementById("voiceButton");
+const voiceHint = document.getElementById("voiceHint");
 
 let W, H, DPR;
 let particles = [];
@@ -144,14 +189,12 @@ let direction = 1;
 
 let rotation = 0;
 let lastTime = 0;
-
-// Estado de fala: depois conectaremos à voz da AtenAI
 let speaking = false;
 
 const image = new Image();
 let imageReady = false;
 
-if (IMAGE_URL && IMAGE_URL !== "COLE_O_LINK_DA_IMAGEM_AQUI") {
+if (IMAGE_URL) {
   image.onload = () => {
     imageReady = true;
     statusText.textContent = "IMAGE READY";
@@ -207,10 +250,8 @@ function createParticles() {
       sx: Math.sin(phi) * Math.cos(theta) * radius,
       sy: Math.sin(phi) * Math.sin(theta) * radius,
       sz: Math.cos(phi) * radius,
-
       tx: 0,
       ty: 0,
-
       size: random(.6, 1.5),
       phase: random(0, Math.PI * 2)
     });
@@ -222,10 +263,7 @@ function createParticles() {
 function updateTargets() {
   if (!particles.length || !W || !H) return;
 
-  const cols = Math.ceil(
-    Math.sqrt(PARTICLE_COUNT * W / H)
-  );
-
+  const cols = Math.ceil(Math.sqrt(PARTICLE_COUNT * W / H));
   const rows = Math.ceil(PARTICLE_COUNT / cols);
 
   particles.forEach((p, i) => {
@@ -247,10 +285,7 @@ function drawSphere(time, opacity = 1) {
 
   ctx.save();
 
-  const halo = ctx.createRadialGradient(
-    cx, cy, 10, cx, cy, 260
-  );
-
+  const halo = ctx.createRadialGradient(cx, cy, 10, cx, cy, 260);
   halo.addColorStop(0, "rgba(255,190,80,.12)");
   halo.addColorStop(1, "rgba(0,0,0,0)");
 
@@ -259,56 +294,36 @@ function drawSphere(time, opacity = 1) {
   ctx.fillRect(0, 0, W, H);
 
   particles.forEach(p => {
-    const x3 =
-      p.sx * Math.cos(rotation) -
-      p.sz * Math.sin(rotation);
-
-    const z3 =
-      p.sx * Math.sin(rotation) +
-      p.sz * Math.cos(rotation);
+    const x3 = p.sx * Math.cos(rotation) - p.sz * Math.sin(rotation);
+    const z3 = p.sx * Math.sin(rotation) + p.sz * Math.cos(rotation);
 
     const perspective = 450 / (450 + z3);
-
     const x = cx + x3 * perspective;
     const y = cy + p.sy * perspective;
 
-    const twinkle = .65 +
-      .35 * Math.sin(time * .0015 + p.phase);
+    const twinkle = .65 + .35 * Math.sin(time * .0015 + p.phase);
 
     ctx.globalAlpha = opacity * twinkle;
     ctx.fillStyle = "#ffd477";
 
     ctx.beginPath();
-    ctx.arc(
-      x, y,
-      p.size * perspective,
-      0, Math.PI * 2
-    );
+    ctx.arc(x, y, p.size * perspective, 0, Math.PI * 2);
     ctx.fill();
   });
 
-  // Anéis
   ctx.globalAlpha = opacity;
   ctx.save();
   ctx.translate(cx, cy);
 
   for (let i = 0; i < 3; i++) {
     ctx.save();
-
-    ctx.rotate(
-      rotation * (i % 2 === 0 ? 1 : -1) + i * 1.05
-    );
+    ctx.rotate(rotation * (i % 2 === 0 ? 1 : -1) + i * 1.05);
 
     ctx.strokeStyle = `rgba(230,175,85,${.30 + i * .07})`;
     ctx.lineWidth = 1;
 
     ctx.beginPath();
-    ctx.ellipse(
-      0, 0,
-      190 + i * 17,
-      48 + i * 9,
-      0, 0, Math.PI * 2
-    );
+    ctx.ellipse(0, 0, 190 + i * 17, 48 + i * 9, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.restore();
@@ -325,29 +340,15 @@ function drawSphere(time, opacity = 1) {
 function drawAtenai(time) {
   if (!imageReady) return;
 
-  // Movimento natural e lento
   const idleX = Math.sin(time * .00035) * W * .035;
   const idleY = Math.sin(time * .00055) * H * .018;
 
-  // Movimentos mais expressivos durante a fala
-  const speechX = speaking
-    ? Math.sin(time * .003) * W * .012
-    : 0;
+  const speechX = speaking ? Math.sin(time * .003) * W * .012 : 0;
+  const speechY = speaking ? Math.sin(time * .004) * H * .009 : 0;
 
-  const speechY = speaking
-    ? Math.sin(time * .004) * H * .009
-    : 0;
-
-  const sway = Math.sin(time * .0008) *
-    (speaking ? .012 : .003);
-
-  const breathing = Math.sin(time * .0018) *
-    (speaking ? .008 : .003);
-
+  const sway = Math.sin(time * .0008) * (speaking ? .012 : .003);
+  const breathing = Math.sin(time * .0018) * (speaking ? .008 : .003);
   const scale = 1.02 + breathing;
-
-  const drawWidth = W * scale;
-  const drawHeight = H * scale;
 
   ctx.save();
 
@@ -357,15 +358,9 @@ function drawAtenai(time) {
   );
 
   ctx.rotate(sway);
-
   ctx.scale(scale, scale);
 
-  // Mantém a imagem cobrindo a tela
-  const coverScale = Math.max(
-    W / image.width,
-    H / image.height
-  );
-
+  const coverScale = Math.max(W / image.width, H / image.height);
   const finalWidth = image.width * coverScale / scale;
   const finalHeight = image.height * coverScale / scale;
 
@@ -398,10 +393,7 @@ function drawTransformation(t) {
     ctx.restore();
   }
 
-  const particleOpacity = Math.max(
-    0,
-    1 - Math.max(0, (t - .75) / .25)
-  );
+  const particleOpacity = Math.max(0, 1 - Math.max(0, (t - .75) / .25));
 
   if (particleOpacity <= 0) return;
 
@@ -429,10 +421,7 @@ function drawTransformation(t) {
 // ======================================
 
 function animate(time) {
-  const delta = lastTime
-    ? Math.min(time - lastTime, 40)
-    : 16.67;
-
+  const delta = lastTime ? Math.min(time - lastTime, 40) : 16.67;
   lastTime = time;
 
   const step = delta / 16.67;
@@ -476,7 +465,7 @@ function animate(time) {
 }
 
 // ======================================
-// CONTROLES
+// CONTROLES VISUAIS
 // ======================================
 
 function toggle() {
@@ -502,9 +491,6 @@ function toggle() {
 
 canvas.addEventListener("click", toggle);
 
-// Tecla espaço: esfera/imagem
-// Tecla S: demonstração dos movimentos de fala
-
 window.addEventListener("keydown", e => {
   if (e.code === "Space") {
     e.preventDefault();
@@ -513,28 +499,223 @@ window.addEventListener("keydown", e => {
 
   if (e.key.toLowerCase() === "s" && mode === "image") {
     speaking = !speaking;
-
-    statusText.textContent = speaking
-      ? "VOICE MOTION ON"
-      : "ATENAI ACTIVE";
+    statusText.textContent = speaking ? "VOICE MOTION ON" : "ATENAI ACTIVE";
   }
 });
-
-// ======================================
-// FUTURA CONEXÃO COM A VOZ
-// ======================================
 
 function setSpeaking(value) {
   speaking = value;
 }
 
 // ======================================
+// SISTEMA DE VOZ
+// ======================================
+
+const SpeechRecognition =
+  window.SpeechRecognition || window.webkitSpeechRecognition;
+
+let recognition = null;
+let listening = false;
+
+if (SpeechRecognition) {
+  recognition = new SpeechRecognition();
+  recognition.lang = "pt-BR";
+  recognition.continuous = false;
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 1;
+
+  recognition.onstart = () => {
+    listening = true;
+    voiceButton.classList.add("listening");
+    voiceHint.textContent = "ESTOU OUVINDO...";
+    statusText.textContent = "LISTENING";
+  };
+
+  recognition.onresult = event => {
+    const transcript = event.results[0][0].transcript.trim();
+    statusText.textContent = "PROCESSING";
+    processCommand(transcript);
+  };
+
+  recognition.onerror = event => {
+    if (event.error === "not-allowed") {
+      statusText.textContent = "MICROPHONE BLOCKED";
+      voiceHint.textContent = "PERMITA O MICROFONE";
+    } else if (event.error === "no-speech") {
+      statusText.textContent = "NO VOICE DETECTED";
+      voiceHint.textContent = "TENTE NOVAMENTE";
+    } else {
+      statusText.textContent = "VOICE ERROR";
+      voiceHint.textContent = "TOQUE PARA TENTAR";
+    }
+  };
+
+  recognition.onend = () => {
+    listening = false;
+    voiceButton.classList.remove("listening");
+
+    if (!speaking) {
+      voiceHint.textContent = "TOQUE PARA FALAR";
+      if (statusText.textContent === "LISTENING") {
+        statusText.textContent = "SYSTEM ONLINE";
+      }
+    }
+  };
+}
+
+// ======================================
+// RESPOSTA FALADA
+// ======================================
+
+function speak(text) {
+  if (!("speechSynthesis" in window)) {
+    statusText.textContent = "SPEECH NOT SUPPORTED";
+    return;
+  }
+
+  window.speechSynthesis.cancel();
+
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "pt-BR";
+  utterance.rate = 1;
+  utterance.pitch = 1;
+  utterance.volume = 1;
+
+  utterance.onstart = () => {
+    speaking = true;
+    statusText.textContent = "ATENAI SPEAKING";
+    voiceHint.textContent = "ATENAI RESPONDENDO";
+  };
+
+  utterance.onend = () => {
+    speaking = false;
+    statusText.textContent = "ATENAI ACTIVE";
+    voiceHint.textContent = "TOQUE PARA FALAR";
+  };
+
+  utterance.onerror = () => {
+    speaking = false;
+    statusText.textContent = "SYSTEM ONLINE";
+    voiceHint.textContent = "TOQUE PARA FALAR";
+  };
+
+  window.speechSynthesis.speak(utterance);
+}
+
+// ======================================
+// COMANDOS INICIAIS
+// ======================================
+
+function processCommand(text) {
+  const command = text.toLowerCase().normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  if (
+    command.includes("atenai") ||
+    command.includes("aten ai")
+  ) {
+    speak("Estou aqui. Como posso ajudar?");
+    return;
+  }
+
+  if (
+    command.includes("mostrar esfera") ||
+    command.includes("voltar esfera")
+  ) {
+    if (mode === "image") toggle();
+    speak("Voltando para o modo esfera.");
+    return;
+  }
+
+  if (
+    command.includes("mostrar imagem") ||
+    command.includes("aparecer") ||
+    command.includes("ativar imagem")
+  ) {
+    if (mode === "sphere" && imageReady) toggle();
+    speak("Ativando minha interface visual.");
+    return;
+  }
+
+  if (
+    command.includes("que horas") ||
+    command.includes("horario")
+  ) {
+    const now = new Date();
+    const time = now.toLocaleTimeString("pt-BR", {
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+
+    speak("Agora são " + time);
+    return;
+  }
+
+  if (
+    command.includes("ola") ||
+    command.includes("oi") ||
+    command.includes("bom dia") ||
+    command.includes("boa tarde") ||
+    command.includes("boa noite")
+  ) {
+    speak("Olá! Estou pronta para ajudar.");
+    return;
+  }
+
+  if (
+    command.includes("quem e voce") ||
+    command.includes("seu nome")
+  ) {
+    speak("Eu sou a AtenAI, sua assistente pessoal.");
+    return;
+  }
+
+  speak(
+    "Recebi seu comando: " + text +
+    ". Ainda estou aprendendo. Minha inteligência artificial será conectada em uma próxima etapa."
+  );
+}
+
+// ======================================
+// BOTÃO DO MICROFONE
+// ======================================
+
+voiceButton.addEventListener("click", () => {
+  if (!recognition) {
+    statusText.textContent = "VOICE NOT SUPPORTED";
+    voiceHint.textContent = "NAVEGADOR INCOMPATÍVEL";
+    return;
+  }
+
+  if (listening) {
+    recognition.stop();
+    return;
+  }
+
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+
+  try {
+    recognition.start();
+  } catch (error) {
+    statusText.textContent = "TRY AGAIN";
+  }
+});
+
+// ======================================
 // INICIALIZAÇÃO
 // ======================================
 
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./service-worker.js")
+      .catch(error => console.log("Erro:", error));
+  });
+}
+
 resize();
 createParticles();
-
 requestAnimationFrame(animate);
 
 </script>
