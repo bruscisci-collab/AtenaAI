@@ -152,6 +152,38 @@ canvas {
   cursor: pointer;
 }
 
+/* DIGITAR EM VEZ DE FALAR */
+
+.type-button {
+  position: fixed;
+  z-index: 30;
+  bottom: 75px;
+  left: calc(50% + 55px);
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid rgba(245,213,138,.4);
+  background: rgba(15,12,7,.7);
+  color: #f5d58a;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+/* DIAGNÓSTICO (o que o microfone está fazendo) */
+
+.debug {
+  position: fixed;
+  z-index: 20;
+  top: 95px;
+  left: 16px;
+  right: 16px;
+  text-align: center;
+  color: #7d6540;
+  font-size: 10px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
 /* LEGENDA DA RESPOSTA */
 
 .caption {
@@ -185,6 +217,8 @@ canvas {
 <div class="caption" id="caption"></div>
 <div class="voice-hint" id="voiceHint">TOQUE PARA FALAR</div>
 <button class="voice-button" id="voiceButton" aria-label="Falar com AtenAI">🎙</button>
+<button class="type-button" id="typeButton" aria-label="Digitar pedido">⌨</button>
+<div class="debug" id="debug"></div>
 
 <div class="status" id="status">SYSTEM ONLINE</div>
 
@@ -210,6 +244,18 @@ const voiceButton = document.getElementById("voiceButton");
 const voiceHint = document.getElementById("voiceHint");
 const caption = document.getElementById("caption");
 const settingsButton = document.getElementById("settingsButton");
+const typeButton = document.getElementById("typeButton");
+const debugBox = document.getElementById("debug");
+
+// Mostra na tela os últimos passos do microfone e da IA (diagnóstico)
+const debugLines = [];
+
+function debugLog(text) {
+  const time = new Date().toLocaleTimeString("pt-BR");
+  debugLines.push(time + " " + text);
+  if (debugLines.length > 6) debugLines.shift();
+  debugBox.textContent = debugLines.join(" · ");
+}
 
 let W, H, DPR;
 let particles = [];
@@ -541,6 +587,7 @@ const SpeechRecognition =
 let recognition = null;
 let gotResult = false;
 let gotError = false;
+let listenWatchdog = null;
 
 if (SpeechRecognition) {
   recognition = new SpeechRecognition();
@@ -550,30 +597,46 @@ if (SpeechRecognition) {
   recognition.maxAlternatives = 1;
 
   recognition.onstart = () => {
+    debugLog("mic ligado");
     listening = true;
     hearingSound = false;
     gotResult = false;
     gotError = false;
+
+    // Trava: se em 12 segundos nada for entendido, fecha o microfone
+    clearTimeout(listenWatchdog);
+    listenWatchdog = setTimeout(() => {
+      if (listening && !gotResult) {
+        debugLog("tempo esgotado");
+        try { recognition.abort(); } catch (e) {}
+        // Alguns Android não avisam que fecharam: forçamos o fim
+        setTimeout(() => { if (listening) recognition.onend(); }, 800);
+      }
+    }, 12000);
     voiceButton.classList.add("listening");
     voiceHint.textContent = "ESTOU OUVINDO...";
     statusText.textContent = "LISTENING";
     startMicMeter();
   };
 
+  recognition.onaudiostart = () => { debugLog("ouvindo áudio"); };
   recognition.onsoundstart = () => { hearingSound = true; };
-  recognition.onspeechstart = () => { hearingSound = true; };
+  recognition.onspeechstart = () => { hearingSound = true; debugLog("voz detectada"); };
   recognition.onsoundend = () => { hearingSound = false; };
-  recognition.onspeechend = () => { hearingSound = false; };
+  recognition.onspeechend = () => { hearingSound = false; debugLog("voz terminou"); };
+  recognition.onnomatch = () => { debugLog("não reconheceu"); };
 
   recognition.onresult = event => {
     gotResult = true;
     const transcript = event.results[0][0].transcript.trim();
+    debugLog("entendi: " + transcript);
     statusText.textContent = "PROCESSING";
     processCommand(transcript);
   };
 
   recognition.onerror = event => {
     gotError = true;
+    debugLog("erro mic: " + event.error);
 
     // Se o medidor estava ligado e o reconhecimento falhou,
     // desliga o medidor de vez (pode ser conflito no microfone)
@@ -602,6 +665,9 @@ if (SpeechRecognition) {
   };
 
   recognition.onend = () => {
+    if (!listening) return; // já tratado
+    debugLog("mic desligado");
+    clearTimeout(listenWatchdog);
     listening = false;
     hearingSound = false;
     stopMicMeter();
@@ -707,6 +773,7 @@ function speak(text) {
   utterance.volume = 1;
 
   utterance.onstart = () => {
+    debugLog("falando");
     speaking = true;
     gotWordEvents = false;
     statusText.textContent = "ATENAI SPEAKING";
@@ -723,7 +790,8 @@ function speak(text) {
     runPendingAction();
   };
 
-  utterance.onerror = () => {
+  utterance.onerror = event => {
+    debugLog("erro voz: " + (event && event.error));
     speaking = false;
     statusText.textContent = "SYSTEM ONLINE";
     voiceHint.textContent = "TOQUE PARA FALAR";
@@ -1033,10 +1101,13 @@ async function processCommand(text) {
   caption.textContent = "“" + cleaned + "”";
 
   try {
+    debugLog("perguntando à IA");
     const answer = await askAI(cleaned);
+    debugLog("IA respondeu");
     speak(answer);
   } catch (error) {
     console.error(error);
+    debugLog("erro IA: " + ((error && error.kind) || (error && error.message) || error));
     // Descarta o turno com problema para não travar as próximas perguntas
     conversation = [];
     pendingUrl = null;
@@ -1071,12 +1142,24 @@ voiceButton.addEventListener("click", () => {
     window.speechSynthesis.cancel();
   }
 
-  unlockVoice();
-
   try {
+    debugLog("iniciando mic");
     recognition.start();
   } catch (error) {
+    debugLog("falha ao iniciar: " + error.message);
     statusText.textContent = "TRY AGAIN";
+  }
+});
+
+// ======================================
+// BOTÃO DE DIGITAR (funciona mesmo sem microfone)
+// ======================================
+
+typeButton.addEventListener("click", () => {
+  const text = prompt("Digite seu pedido para a AtenAI:");
+  if (text && text.trim()) {
+    debugLog("digitado: " + text.trim());
+    processCommand(text.trim());
   }
 });
 
