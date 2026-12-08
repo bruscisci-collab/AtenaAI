@@ -1,4 +1,4 @@
-const CACHE_NAME = "atenai-v3";
+const CACHE_NAME = "atenai-v4";
 
 const FILES_TO_CACHE = [
   "./",
