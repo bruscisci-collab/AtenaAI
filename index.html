@@ -284,9 +284,11 @@ let analyserData = null;
 let micLevel = 0;
 let hearingSound = false; // o reconhecimento de voz detectou fala
 
-// Alguns Android não deixam medir o microfone enquanto o
-// reconhecimento de voz está ligado. Se der conflito, desligamos o medidor.
-let micMeterEnabled = storeGet("atenai_mic_meter", "on") !== "off";
+// No celular, medir o microfone ao mesmo tempo que o reconhecimento
+// de voz faz o reconhecimento parar de ouvir. Por isso o medidor real
+// só liga no computador; no celular a esfera reage aos eventos de fala.
+const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+let micMeterEnabled = !IS_MOBILE && storeGet("atenai_mic_meter", "on") !== "off";
 
 async function startMicMeter() {
   if (!micMeterEnabled || micStream) return;
@@ -537,6 +539,8 @@ const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
 
 let recognition = null;
+let gotResult = false;
+let gotError = false;
 
 if (SpeechRecognition) {
   recognition = new SpeechRecognition();
@@ -548,6 +552,8 @@ if (SpeechRecognition) {
   recognition.onstart = () => {
     listening = true;
     hearingSound = false;
+    gotResult = false;
+    gotError = false;
     voiceButton.classList.add("listening");
     voiceHint.textContent = "ESTOU OUVINDO...";
     statusText.textContent = "LISTENING";
@@ -560,27 +566,38 @@ if (SpeechRecognition) {
   recognition.onspeechend = () => { hearingSound = false; };
 
   recognition.onresult = event => {
+    gotResult = true;
     const transcript = event.results[0][0].transcript.trim();
     statusText.textContent = "PROCESSING";
     processCommand(transcript);
   };
 
   recognition.onerror = event => {
-    if (event.error === "not-allowed") {
+    gotError = true;
+
+    // Se o medidor estava ligado e o reconhecimento falhou,
+    // desliga o medidor de vez (pode ser conflito no microfone)
+    if (micStream && event.error !== "not-allowed") {
+      micMeterEnabled = false;
+      storeSet("atenai_mic_meter", "off");
+    }
+
+    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       statusText.textContent = "MICROPHONE BLOCKED";
       voiceHint.textContent = "PERMITA O MICROFONE";
+      caption.textContent = "Permita o microfone para a AtenAI nas configurações do celular.";
     } else if (event.error === "no-speech") {
       statusText.textContent = "NO VOICE DETECTED";
       voiceHint.textContent = "TENTE NOVAMENTE";
-    } else if (event.error === "audio-capture" && micMeterEnabled) {
-      // Conflito entre o medidor e o reconhecimento: desliga o medidor
-      micMeterEnabled = false;
-      storeSet("atenai_mic_meter", "off");
-      statusText.textContent = "MIC ADJUSTED";
-      voiceHint.textContent = "TOQUE E FALE DE NOVO";
-    } else {
-      statusText.textContent = "VOICE ERROR";
+      caption.textContent = "Não ouvi nada. Toque no microfone e fale.";
+    } else if (event.error === "network") {
+      statusText.textContent = "VOICE NETWORK ERROR";
       voiceHint.textContent = "TOQUE PARA TENTAR";
+      caption.textContent = "O reconhecimento de voz precisa de internet.";
+    } else {
+      statusText.textContent = "VOICE ERROR: " + event.error;
+      voiceHint.textContent = "TOQUE PARA TENTAR";
+      caption.textContent = "Erro no microfone (" + event.error + "). Tente de novo.";
     }
   };
 
@@ -595,6 +612,12 @@ if (SpeechRecognition) {
       queuedSpeech = null;
       speak(text);
       return;
+    }
+
+    // Microfone fechou sem entender nada e sem erro: avisa na tela
+    if (!gotResult && !gotError) {
+      statusText.textContent = "NOTHING UNDERSTOOD";
+      caption.textContent = "Não entendi. Toque no microfone e fale de novo.";
     }
 
     if (!speaking && !thinking) {
@@ -732,9 +755,14 @@ class AIError extends Error {
 
 async function geminiFetch(path, options = {}) {
   let response;
+  // Se o Gemini demorar mais de 25 segundos, desiste e avisa
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+
   try {
     response = await fetch(GEMINI_BASE + path, {
       ...options,
+      signal: controller.signal,
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": getApiKey(),
@@ -742,7 +770,10 @@ async function geminiFetch(path, options = {}) {
       }
     });
   } catch (e) {
+    if (e.name === "AbortError") throw new AIError("timeout", "Demorou demais");
     throw new AIError("offline", "Sem conexão");
+  } finally {
+    clearTimeout(timer);
   }
 
   const data = await response.json().catch(() => ({}));
@@ -976,6 +1007,8 @@ function explainError(error) {
       return "Atingi meu limite grátis por agora. Tente de novo daqui a pouco, ou amanhã cedo.";
     case "offline":
       return "Estou sem conexão com a internet no momento.";
+    case "timeout":
+      return "O Gemini demorou demais para responder. Tente de novo.";
     default:
       return "Tive um problema ao pensar na resposta. Tente de novo.";
   }
@@ -1007,7 +1040,12 @@ async function processCommand(text) {
     // Descarta o turno com problema para não travar as próximas perguntas
     conversation = [];
     pendingUrl = null;
+    statusText.textContent = "ERROR: " + ((error && error.kind) || "unknown").toUpperCase();
     speak(explainError(error));
+    // Mostra o detalhe técnico na tela, para ajudar a descobrir o problema
+    if (error && error.message) {
+      caption.textContent += " (" + error.message.slice(0, 140) + ")";
+    }
   } finally {
     thinking = false;
   }
