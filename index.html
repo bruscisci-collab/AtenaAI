@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -30,7 +29,6 @@ canvas {
   inset: 0;
   width: 100%;
   height: 100%;
-  cursor: pointer;
 }
 
 .brand {
@@ -136,6 +134,39 @@ canvas {
   letter-spacing: 3px;
   white-space: nowrap;
 }
+
+/* CONFIGURAÇÕES */
+
+.settings-button {
+  position: fixed;
+  z-index: 30;
+  top: 18px;
+  right: 16px;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(245,213,138,.4);
+  background: rgba(15,12,7,.7);
+  color: #f5d58a;
+  font-size: 17px;
+  cursor: pointer;
+}
+
+/* LEGENDA DA RESPOSTA */
+
+.caption {
+  position: fixed;
+  z-index: 20;
+  left: 16px;
+  right: 16px;
+  bottom: 160px;
+  text-align: center;
+  color: #f5e2b0;
+  font-size: 14px;
+  line-height: 1.4;
+  text-shadow: 0 0 8px #000, 0 0 3px #000;
+  pointer-events: none;
+}
 </style>
 </head>
 
@@ -149,18 +180,15 @@ canvas {
 <canvas id="atenai"></canvas>
 <div class="scanlines"></div>
 
+<button class="settings-button" id="settingsButton" aria-label="Configurações">⚙</button>
+
+<div class="caption" id="caption"></div>
 <div class="voice-hint" id="voiceHint">TOQUE PARA FALAR</div>
 <button class="voice-button" id="voiceButton" aria-label="Falar com AtenAI">🎙</button>
 
-<div class="status" id="status"<button id="micBtn" onclick="startListening()">🎙</button>>SYSTEM ONLINE</div>
+<div class="status" id="status">SYSTEM ONLINE</div>
 
 <script>
-// ======================================
-// IMAGEM DA ATENAI
-// ======================================
-
-const IMAGE_URL = "https://i.pinimg.com/736x/02/43/fb/0243fb0734c4ac81a8ebd712375fc995.jpg";
-
 // ======================================
 // CONFIGURAÇÕES
 // ======================================
@@ -168,6 +196,8 @@ const IMAGE_URL = "https://i.pinimg.com/736x/02/43/fb/0243fb0734c4ac81a8ebd71237
 const PARTICLE_COUNT = 1800;
 const ROTATION_SPEED = 0.00022;
 const MAX_PIXEL_RATIO = 1.5;
+const SPHERE_RADIUS = 145;
+const MAX_EXPANSION = 0.55; // quanto a esfera cresce no som mais alto (55%)
 
 const canvas = document.getElementById("atenai");
 const ctx = canvas.getContext("2d", {
@@ -178,34 +208,22 @@ const ctx = canvas.getContext("2d", {
 const statusText = document.getElementById("status");
 const voiceButton = document.getElementById("voiceButton");
 const voiceHint = document.getElementById("voiceHint");
+const caption = document.getElementById("caption");
+const settingsButton = document.getElementById("settingsButton");
 
 let W, H, DPR;
 let particles = [];
 
-let mode = "sphere";
-let transitioning = false;
-let progress = 0;
-let direction = 1;
-
 let rotation = 0;
 let lastTime = 0;
+
+// Estados da AtenAI
+let listening = false;
 let speaking = false;
+let thinking = false;
 
-const image = new Image();
-let imageReady = false;
-
-if (IMAGE_URL) {
-  image.onload = () => {
-    imageReady = true;
-    statusText.textContent = "IMAGE READY";
-  };
-
-  image.onerror = () => {
-    statusText.textContent = "IMAGE NOT FOUND";
-  };
-
-  image.src = IMAGE_URL;
-}
+// Nível de som que a esfera mostra (0 = silêncio, 1 = som máximo)
+let audioLevel = 0;
 
 // ======================================
 // TAMANHO DA TELA
@@ -224,8 +242,6 @@ function resize() {
   canvas.style.height = H + "px";
 
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-
-  updateTargets();
 }
 
 window.addEventListener("resize", resize);
@@ -244,174 +260,194 @@ function createParticles() {
   for (let i = 0; i < PARTICLE_COUNT; i++) {
     const theta = Math.random() * Math.PI * 2;
     const phi = Math.acos(random(-1, 1));
-    const radius = 145;
 
     particles.push({
-      sx: Math.sin(phi) * Math.cos(theta) * radius,
-      sy: Math.sin(phi) * Math.sin(theta) * radius,
-      sz: Math.cos(phi) * radius,
-      tx: 0,
-      ty: 0,
+      // direção do ponto na esfera (raio 1)
+      sx: Math.sin(phi) * Math.cos(theta),
+      sy: Math.sin(phi) * Math.sin(theta),
+      sz: Math.cos(phi),
       size: random(.6, 1.5),
       phase: random(0, Math.PI * 2)
     });
   }
-
-  updateTargets();
 }
 
-function updateTargets() {
-  if (!particles.length || !W || !H) return;
+// ======================================
+// MEDIDOR DE SOM
+// ======================================
 
-  const cols = Math.ceil(Math.sqrt(PARTICLE_COUNT * W / H));
-  const rows = Math.ceil(PARTICLE_COUNT / cols);
+// --- Som que ela OUVE (microfone) ---
+let micStream = null;
+let audioCtx = null;
+let analyser = null;
+let analyserData = null;
+let micLevel = 0;
+let hearingSound = false; // o reconhecimento de voz detectou fala
 
-  particles.forEach((p, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
+// Alguns Android não deixam medir o microfone enquanto o
+// reconhecimento de voz está ligado. Se der conflito, desligamos o medidor.
+let micMeterEnabled = storeGet("atenai_mic_meter", "on") !== "off";
 
-    p.tx = (col / Math.max(1, cols - 1) - .5) * W;
-    p.ty = (row / Math.max(1, rows - 1) - .5) * H;
-  });
+async function startMicMeter() {
+  if (!micMeterEnabled || micStream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true }
+    });
+
+    if (!listening) {
+      stopMicMeter();
+      return;
+    }
+
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+
+    const source = audioCtx.createMediaStreamSource(micStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    analyserData = new Uint8Array(analyser.fftSize);
+    source.connect(analyser);
+  } catch (e) {
+    stopMicMeter();
+  }
+}
+
+function stopMicMeter() {
+  if (micStream) {
+    micStream.getTracks().forEach(track => track.stop());
+  }
+  micStream = null;
+  analyser = null;
+  micLevel = 0;
+}
+
+function readMicLevel() {
+  if (!analyser) return 0;
+
+  analyser.getByteTimeDomainData(analyserData);
+
+  let sum = 0;
+  for (let i = 0; i < analyserData.length; i++) {
+    const v = (analyserData[i] - 128) / 128;
+    sum += v * v;
+  }
+
+  const rms = Math.sqrt(sum / analyserData.length);
+  // voz normal fica por volta de 0.05–0.2 de RMS
+  return Math.min(1, rms * 6);
+}
+
+// --- Som que ela FALA ---
+// O navegador não deixa medir o áudio da voz sintetizada,
+// então a esfera pulsa a cada palavra falada.
+let wordPulse = 0;
+let gotWordEvents = false;
+
+function onWordSpoken() {
+  gotWordEvents = true;
+  wordPulse = random(.65, 1);
+}
+
+// Calcula o nível de som a cada quadro
+function updateAudioLevel(time, step) {
+  let target = 0;
+
+  if (listening) {
+    micLevel = Math.max(readMicLevel(), micLevel * .85);
+
+    // Se o medidor não estiver disponível, usa a detecção de fala
+    const simulated = hearingSound
+      ? .25 + .2 * Math.abs(Math.sin(time * .013)) * Math.abs(Math.sin(time * .0071))
+      : .04;
+
+    target = analyser ? Math.max(micLevel, hearingSound ? .12 : 0) : simulated;
+  } else if (speaking) {
+    if (gotWordEvents) {
+      wordPulse *= Math.pow(.9, step);
+      target = .15 + wordPulse * .75;
+    } else {
+      // voz sem eventos de palavra: ritmo de fala aproximado
+      target = .25 + .45 * Math.abs(Math.sin(time * .011)) * (.6 + .4 * Math.sin(time * .0037));
+    }
+  } else if (thinking) {
+    target = .08 + .07 * Math.sin(time * .006);
+  }
+
+  // Sobe rápido e desce devagar, para parecer natural
+  const speed = target > audioLevel ? .45 : .08;
+  audioLevel += (target - audioLevel) * Math.min(1, speed * step);
 }
 
 // ======================================
 // ESFERA
 // ======================================
 
-function drawSphere(time, opacity = 1) {
+function drawSphere(time) {
   const cx = W / 2;
   const cy = H / 2 + 10;
 
+  // A esfera cresce conforme o som
+  const expansion = 1 + audioLevel * MAX_EXPANSION;
+  const radius = SPHERE_RADIUS * expansion;
+
   ctx.save();
 
-  const halo = ctx.createRadialGradient(cx, cy, 10, cx, cy, 260);
-  halo.addColorStop(0, "rgba(255,190,80,.12)");
+  // Brilho em volta, mais forte e maior com o som
+  const haloRadius = 260 * expansion;
+  const halo = ctx.createRadialGradient(cx, cy, 10, cx, cy, haloRadius);
+  halo.addColorStop(0, `rgba(255,190,80,${.12 + audioLevel * .22})`);
   halo.addColorStop(1, "rgba(0,0,0,0)");
 
-  ctx.globalAlpha = opacity;
   ctx.fillStyle = halo;
   ctx.fillRect(0, 0, W, H);
 
+  ctx.fillStyle = "#ffd477";
+
   particles.forEach(p => {
-    const x3 = p.sx * Math.cos(rotation) - p.sz * Math.sin(rotation);
-    const z3 = p.sx * Math.sin(rotation) + p.sz * Math.cos(rotation);
+    // Cada ponto vibra um pouco diferente, como uma onda de som
+    const wave = 1 + audioLevel * .18 * Math.sin(time * .012 + p.phase * 4);
+    const r = radius * wave;
+
+    const px = p.sx * r;
+    const py = p.sy * r;
+    const pz = p.sz * r;
+
+    const x3 = px * Math.cos(rotation) - pz * Math.sin(rotation);
+    const z3 = px * Math.sin(rotation) + pz * Math.cos(rotation);
 
     const perspective = 450 / (450 + z3);
     const x = cx + x3 * perspective;
-    const y = cy + p.sy * perspective;
+    const y = cy + py * perspective;
 
     const twinkle = .65 + .35 * Math.sin(time * .0015 + p.phase);
 
-    ctx.globalAlpha = opacity * twinkle;
-    ctx.fillStyle = "#ffd477";
+    ctx.globalAlpha = Math.min(1, twinkle + audioLevel * .3);
 
     ctx.beginPath();
-    ctx.arc(x, y, p.size * perspective, 0, Math.PI * 2);
+    ctx.arc(x, y, p.size * perspective * (1 + audioLevel * .4), 0, Math.PI * 2);
     ctx.fill();
   });
 
-  ctx.globalAlpha = opacity;
-  ctx.save();
+  // Anéis
+  ctx.globalAlpha = 1;
   ctx.translate(cx, cy);
 
   for (let i = 0; i < 3; i++) {
     ctx.save();
     ctx.rotate(rotation * (i % 2 === 0 ? 1 : -1) + i * 1.05);
 
-    ctx.strokeStyle = `rgba(230,175,85,${.30 + i * .07})`;
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(230,175,85,${.30 + i * .07 + audioLevel * .3})`;
+    ctx.lineWidth = 1 + audioLevel;
 
     ctx.beginPath();
-    ctx.ellipse(0, 0, 190 + i * 17, 48 + i * 9, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 0, (190 + i * 17) * expansion, (48 + i * 9) * expansion, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.restore();
   }
-
-  ctx.restore();
-  ctx.restore();
-}
-
-// ======================================
-// MOVIMENTO DA ATENAI
-// ======================================
-
-function drawAtenai(time) {
-  if (!imageReady) return;
-
-  const idleX = Math.sin(time * .00035) * W * .035;
-  const idleY = Math.sin(time * .00055) * H * .018;
-
-  const speechX = speaking ? Math.sin(time * .003) * W * .012 : 0;
-  const speechY = speaking ? Math.sin(time * .004) * H * .009 : 0;
-
-  const sway = Math.sin(time * .0008) * (speaking ? .012 : .003);
-  const breathing = Math.sin(time * .0018) * (speaking ? .008 : .003);
-  const scale = 1.02 + breathing;
-
-  ctx.save();
-
-  ctx.translate(
-    W / 2 + idleX + speechX,
-    H / 2 + idleY + speechY
-  );
-
-  ctx.rotate(sway);
-  ctx.scale(scale, scale);
-
-  const coverScale = Math.max(W / image.width, H / image.height);
-  const finalWidth = image.width * coverScale / scale;
-  const finalHeight = image.height * coverScale / scale;
-
-  ctx.drawImage(
-    image,
-    -finalWidth / 2,
-    -finalHeight / 2,
-    finalWidth,
-    finalHeight
-  );
-
-  ctx.restore();
-}
-
-// ======================================
-// TRANSFORMAÇÃO
-// ======================================
-
-function ease(t) {
-  return t * t * (3 - 2 * t);
-}
-
-function drawTransformation(t) {
-  const e = ease(t);
-
-  if (imageReady) {
-    ctx.save();
-    ctx.globalAlpha = Math.min(1, t * 2.5);
-    drawAtenai(performance.now());
-    ctx.restore();
-  }
-
-  const particleOpacity = Math.max(0, 1 - Math.max(0, (t - .75) / .25));
-
-  if (particleOpacity <= 0) return;
-
-  ctx.save();
-  ctx.globalAlpha = particleOpacity;
-  ctx.fillStyle = "#ffd477";
-
-  particles.forEach(p => {
-    const startX = W / 2 + p.sx;
-    const startY = H / 2 + p.sy;
-
-    const x = startX + (W / 2 + p.tx - startX) * e;
-    const y = startY + (H / 2 + p.ty - startY) * e;
-
-    ctx.beginPath();
-    ctx.arc(x, y, 1.25, 0, Math.PI * 2);
-    ctx.fill();
-  });
 
   ctx.restore();
 }
@@ -426,86 +462,72 @@ function animate(time) {
 
   const step = delta / 16.67;
 
-  if (mode === "sphere" || transitioning) {
-    rotation += ROTATION_SPEED * delta;
-  }
+  updateAudioLevel(time, step);
+
+  // Gira mais rápido quando tem som
+  rotation += ROTATION_SPEED * delta * (1 + audioLevel * 3);
 
   ctx.fillStyle = "#020202";
   ctx.fillRect(0, 0, W, H);
 
-  if (transitioning) {
-    progress += direction * .012 * step;
-    progress = Math.max(0, Math.min(1, progress));
-
-    if (direction === 1) {
-      drawTransformation(progress);
-
-      if (progress >= 1) {
-        transitioning = false;
-        mode = "image";
-        statusText.textContent = "ATENAI ACTIVE";
-      }
-    } else {
-      drawAtenai(time);
-      drawSphere(time, 1 - progress);
-
-      if (progress <= 0) {
-        transitioning = false;
-        mode = "sphere";
-        statusText.textContent = "SYSTEM ONLINE";
-      }
-    }
-  } else if (mode === "sphere") {
-    drawSphere(time);
-  } else {
-    drawAtenai(time);
-  }
+  drawSphere(time);
 
   requestAnimationFrame(animate);
 }
 
 // ======================================
-// CONTROLES VISUAIS
+// ARMAZENAMENTO LOCAL (chave e contatos)
 // ======================================
 
-function toggle() {
-  if (transitioning) return;
-
-  if (!imageReady && mode === "sphere") {
-    statusText.textContent = "WAITING FOR IMAGE";
-    return;
-  }
-
-  transitioning = true;
-
-  if (mode === "sphere") {
-    direction = 1;
-    progress = 0;
-    statusText.textContent = "TRANSFORMING...";
-  } else {
-    direction = -1;
-    progress = 1;
-    statusText.textContent = "RECONFIGURING...";
+function storeGet(key, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value;
+  } catch (e) {
+    return fallback;
   }
 }
 
-canvas.addEventListener("click", toggle);
-
-window.addEventListener("keydown", e => {
-  if (e.code === "Space") {
-    e.preventDefault();
-    toggle();
+function storeSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (e) {
+    // armazenamento indisponível: segue sem salvar
   }
+}
 
-  if (e.key.toLowerCase() === "s" && mode === "image") {
-    speaking = !speaking;
-    statusText.textContent = speaking ? "VOICE MOTION ON" : "ATENAI ACTIVE";
+function getApiKey() {
+  return storeGet("atenai_api_key", "");
+}
+
+function getContacts() {
+  try {
+    return JSON.parse(storeGet("atenai_contacts", "{}")) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveContact(name, number) {
+  const contacts = getContacts();
+  contacts[name.toLowerCase()] = number;
+  storeSet("atenai_contacts", JSON.stringify(contacts));
+}
+
+settingsButton.addEventListener("click", () => {
+  const current = getApiKey();
+  const key = prompt(
+    "Cole sua chave grátis do Gemini (aistudio.google.com).\n" +
+    "Ela fica salva só neste aparelho.",
+    current
+  );
+
+  if (key !== null) {
+    storeSet("atenai_api_key", key.trim());
+    geminiModel = null;
+    statusText.textContent = key.trim() ? "KEY SAVED" : "KEY REMOVED";
   }
 });
-
-function setSpeaking(value) {
-  speaking = value;
-}
 
 // ======================================
 // SISTEMA DE VOZ
@@ -515,7 +537,6 @@ const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
 
 let recognition = null;
-let listening = false;
 
 if (SpeechRecognition) {
   recognition = new SpeechRecognition();
@@ -526,10 +547,17 @@ if (SpeechRecognition) {
 
   recognition.onstart = () => {
     listening = true;
+    hearingSound = false;
     voiceButton.classList.add("listening");
     voiceHint.textContent = "ESTOU OUVINDO...";
     statusText.textContent = "LISTENING";
+    startMicMeter();
   };
+
+  recognition.onsoundstart = () => { hearingSound = true; };
+  recognition.onspeechstart = () => { hearingSound = true; };
+  recognition.onsoundend = () => { hearingSound = false; };
+  recognition.onspeechend = () => { hearingSound = false; };
 
   recognition.onresult = event => {
     const transcript = event.results[0][0].transcript.trim();
@@ -544,6 +572,12 @@ if (SpeechRecognition) {
     } else if (event.error === "no-speech") {
       statusText.textContent = "NO VOICE DETECTED";
       voiceHint.textContent = "TENTE NOVAMENTE";
+    } else if (event.error === "audio-capture" && micMeterEnabled) {
+      // Conflito entre o medidor e o reconhecimento: desliga o medidor
+      micMeterEnabled = false;
+      storeSet("atenai_mic_meter", "off");
+      statusText.textContent = "MIC ADJUSTED";
+      voiceHint.textContent = "TOQUE E FALE DE NOVO";
     } else {
       statusText.textContent = "VOICE ERROR";
       voiceHint.textContent = "TOQUE PARA TENTAR";
@@ -552,10 +586,21 @@ if (SpeechRecognition) {
 
   recognition.onend = () => {
     listening = false;
+    hearingSound = false;
+    stopMicMeter();
     voiceButton.classList.remove("listening");
 
-    if (!speaking) {
-      voiceHint.textContent = "TOQUE PARA FALAR";
+    if (queuedSpeech) {
+      const text = queuedSpeech;
+      queuedSpeech = null;
+      speak(text);
+      return;
+    }
+
+    if (!speaking && !thinking) {
+      if (voiceHint.textContent === "ESTOU OUVINDO...") {
+        voiceHint.textContent = "TOQUE PARA FALAR";
+      }
       if (statusText.textContent === "LISTENING") {
         statusText.textContent = "SYSTEM ONLINE";
       }
@@ -567,113 +612,405 @@ if (SpeechRecognition) {
 // RESPOSTA FALADA
 // ======================================
 
+// Ação (abrir app, link) que espera a fala terminar para ser executada
+let pendingUrl = null;
+
+function runPendingAction() {
+  if (!pendingUrl) return;
+  const url = pendingUrl;
+  pendingUrl = null;
+  window.location.href = url;
+}
+
+// Voz em português (as vozes do Android carregam com atraso)
+let ptVoice = null;
+
+function loadVoice() {
+  if (!("speechSynthesis" in window)) return;
+  const voices = window.speechSynthesis.getVoices();
+  ptVoice =
+    voices.find(v => v.lang === "pt-BR") ||
+    voices.find(v => v.lang.replace("_", "-").toLowerCase() === "pt-br") ||
+    voices.find(v => v.lang.toLowerCase().startsWith("pt")) ||
+    null;
+}
+
+if ("speechSynthesis" in window) {
+  loadVoice();
+  window.speechSynthesis.onvoiceschanged = loadVoice;
+}
+
+// O Android só libera a voz depois de um toque do usuário:
+// falamos um "nada" no toque do microfone para destravar.
+let voiceUnlocked = false;
+
+function unlockVoice() {
+  if (voiceUnlocked || !("speechSynthesis" in window)) return;
+  const silent = new SpeechSynthesisUtterance(" ");
+  silent.volume = 0;
+  window.speechSynthesis.speak(silent);
+  voiceUnlocked = true;
+}
+
+// Se o microfone ainda estiver aberto, o Android bloqueia a voz.
+// Então guardamos a fala e só falamos quando o microfone fechar.
+let queuedSpeech = null;
+
 function speak(text) {
-  if (!("speechSynthesis" in window)) {
-    statusText.textContent = "SPEECH NOT SUPPORTED";
+  caption.textContent = text;
+
+  if (listening) {
+    queuedSpeech = text;
     return;
   }
 
-  window.speechSynthesis.cancel();
+  if (!("speechSynthesis" in window)) {
+    statusText.textContent = "SPEECH NOT SUPPORTED";
+    runPendingAction();
+    return;
+  }
+
+  const synth = window.speechSynthesis;
+
+  // Só cancela se algo estiver tocando: cancelar e falar em seguida
+  // faz o Chrome do Android engolir a fala.
+  if (synth.speaking || synth.pending) synth.cancel();
 
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = "pt-BR";
+  if (ptVoice) utterance.voice = ptVoice;
   utterance.rate = 1;
   utterance.pitch = 1;
   utterance.volume = 1;
 
   utterance.onstart = () => {
     speaking = true;
+    gotWordEvents = false;
     statusText.textContent = "ATENAI SPEAKING";
     voiceHint.textContent = "ATENAI RESPONDENDO";
   };
 
+  // A esfera pulsa a cada palavra
+  utterance.onboundary = onWordSpoken;
+
   utterance.onend = () => {
     speaking = false;
-    statusText.textContent = "ATENAI ACTIVE";
+    statusText.textContent = "SYSTEM ONLINE";
     voiceHint.textContent = "TOQUE PARA FALAR";
+    runPendingAction();
   };
 
   utterance.onerror = () => {
     speaking = false;
     statusText.textContent = "SYSTEM ONLINE";
     voiceHint.textContent = "TOQUE PARA FALAR";
+    runPendingAction();
   };
 
-  window.speechSynthesis.speak(utterance);
+  // Pequena pausa evita a fala ser cortada logo depois do microfone fechar
+  setTimeout(() => synth.speak(utterance), 150);
 }
 
 // ======================================
-// COMANDOS INICIAIS
+// CÉREBRO: GEMINI (plano grátis)
 // ======================================
 
-function processCommand(text) {
-  const command = text.toLowerCase().normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
+// Usado se não der para descobrir o modelo automaticamente
+const FALLBACK_MODEL = "gemini-flash-lite-latest";
 
-  if (
-    command.includes("atenai") ||
-    command.includes("aten ai")
-  ) {
+let geminiModel = null;
+let conversation = [];
+
+// Erro com tipo, para dar mensagens claras ao usuário
+class AIError extends Error {
+  constructor(kind, message) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+async function geminiFetch(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(GEMINI_BASE + path, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": getApiKey(),
+        ...(options.headers || {})
+      }
+    });
+  } catch (e) {
+    throw new AIError("offline", "Sem conexão");
+  }
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const message = (data.error && data.error.message) || ("HTTP " + response.status);
+    if (response.status === 429) throw new AIError("limit", message);
+    if (response.status === 400 && /api key/i.test(message)) throw new AIError("key", message);
+    if (response.status === 401 || response.status === 403) throw new AIError("key", message);
+    throw new AIError("api", message);
+  }
+
+  return data;
+}
+
+// Escolhe o modelo "Flash-Lite" mais novo disponível para a chave
+async function pickModel() {
+  if (geminiModel) return geminiModel;
+
+  try {
+    const data = await geminiFetch("/models?pageSize=200");
+    const names = (data.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+      .map(m => m.name.replace(/^models\//, ""))
+      .filter(n => /^gemini-[\d.]+-flash-lite$/.test(n));
+
+    names.sort((a, b) => parseFloat(b.slice(7)) - parseFloat(a.slice(7)));
+    geminiModel = names[0] || FALLBACK_MODEL;
+  } catch (e) {
+    if (e.kind === "key" || e.kind === "offline") throw e;
+    geminiModel = FALLBACK_MODEL;
+  }
+
+  return geminiModel;
+}
+
+function buildSystemPrompt() {
+  const now = new Date().toLocaleString("pt-BR", {
+    weekday: "long",
+    day: "2-digit",
+    month: "long",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+
+  const contacts = getContacts();
+  const contactList = Object.keys(contacts).length
+    ? Object.entries(contacts).map(([n, num]) => `- ${n}: ${num}`).join("\n")
+    : "(nenhum contato salvo ainda)";
+
+  return `Você é a AtenAI, assistente pessoal por voz que roda no celular do usuário.
+Agora é ${now}.
+
+Suas respostas são lidas em voz alta: fale em português do Brasil, de forma natural e curta (uma ou duas frases). Não use listas, markdown, emojis nem links na fala.
+
+Você pode agir no celular usando as ferramentas:
+- enviar_whatsapp: abre o WhatsApp com a mensagem pronta para o contato; o usuário só toca em enviar.
+- ligar: abre o discador com o número.
+- enviar_sms: abre o app de SMS com a mensagem pronta.
+- abrir_link: abre um app ou site por link. Exemplos: YouTube "https://www.youtube.com/results?search_query=...", Google Maps "https://www.google.com/maps/search/?api=1&query=...", rota "https://www.google.com/maps/dir/?api=1&destination=...", pesquisa "https://www.google.com/search?q=...", Spotify "spotify:search:...", Instagram "https://www.instagram.com/", e-mail "mailto:...".
+- salvar_contato: guarda nome e número para usar depois.
+
+Use uma ação por pedido. Números de telefone vão só com dígitos e com código do país (Brasil: 55 + DDD + número, ex: 5511999998888). Se o usuário citar um contato que não está salvo, peça o número.
+Seja honesta sobre limites: você ainda não consegue ler mensagens recebidas, atender ligações nem tocar em botões dentro de outros apps.
+
+Contatos salvos:
+${contactList}`;
+}
+
+const TOOLS = [
+  {
+    name: "enviar_whatsapp",
+    description: "Abre o WhatsApp com uma mensagem já escrita para um número.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        numero: { type: "STRING", description: "Só dígitos, com código do país. Ex: 5511999998888" },
+        mensagem: { type: "STRING", description: "Texto da mensagem" }
+      },
+      required: ["numero", "mensagem"]
+    }
+  },
+  {
+    name: "ligar",
+    description: "Abre o discador do celular com o número para ligar.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        numero: { type: "STRING", description: "Número com código do país. Ex: 5511999998888" }
+      },
+      required: ["numero"]
+    }
+  },
+  {
+    name: "enviar_sms",
+    description: "Abre o app de SMS com a mensagem pronta para o número.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        numero: { type: "STRING", description: "Número com código do país" },
+        mensagem: { type: "STRING", description: "Texto do SMS" }
+      },
+      required: ["numero", "mensagem"]
+    }
+  },
+  {
+    name: "abrir_link",
+    description: "Abre um app ou site no celular por URL (https://, spotify:, mailto:, etc).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        url: { type: "STRING", description: "URL completa a abrir" }
+      },
+      required: ["url"]
+    }
+  },
+  {
+    name: "salvar_contato",
+    description: "Salva um contato (nome e número) para usar em pedidos futuros.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        nome: { type: "STRING" },
+        numero: { type: "STRING", description: "Só dígitos, com código do país" }
+      },
+      required: ["nome", "numero"]
+    }
+  }
+];
+
+function digits(value) {
+  return String(value || "").replace(/\D/g, "");
+}
+
+function runTool(name, input) {
+  switch (name) {
+    case "enviar_whatsapp":
+      pendingUrl = `https://wa.me/${digits(input.numero)}?text=${encodeURIComponent(input.mensagem)}`;
+      return "WhatsApp será aberto com a mensagem pronta assim que você terminar de falar.";
+
+    case "ligar":
+      pendingUrl = `tel:+${digits(input.numero)}`;
+      return "O discador será aberto assim que você terminar de falar.";
+
+    case "enviar_sms":
+      pendingUrl = `sms:+${digits(input.numero)}?body=${encodeURIComponent(input.mensagem)}`;
+      return "O app de SMS será aberto assim que você terminar de falar.";
+
+    case "abrir_link": {
+      const url = String(input.url || "");
+      if (!/^(https?:|spotify:|mailto:|tel:|sms:|whatsapp:|intent:)/i.test(url)) {
+        throw new Error("Tipo de link não permitido: " + url);
+      }
+      pendingUrl = url;
+      return "O link será aberto assim que você terminar de falar.";
+    }
+
+    case "salvar_contato":
+      saveContact(input.nome, digits(input.numero));
+      return `Contato ${input.nome} salvo.`;
+
+    default:
+      throw new Error("Ferramenta desconhecida: " + name);
+  }
+}
+
+async function askAI(userText) {
+  if (!getApiKey()) {
+    return "Ainda não tenho minha chave de acesso. Toque na engrenagem no canto da tela e cole sua chave grátis do Gemini.";
+  }
+
+  const model = await pickModel();
+
+  // Conversa muito longa: começa uma nova para economizar o limite grátis
+  if (conversation.length > 30) conversation = [];
+
+  conversation.push({ role: "user", parts: [{ text: userText }] });
+
+  for (let round = 0; round < 5; round++) {
+    const data = await geminiFetch(`/models/${model}:generateContent`, {
+      method: "POST",
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: buildSystemPrompt() }] },
+        contents: conversation,
+        tools: [{ functionDeclarations: TOOLS }]
+      })
+    });
+
+    const candidate = (data.candidates || [])[0];
+    if (!candidate || !candidate.content || !candidate.content.parts) {
+      return "Desculpe, não consegui responder isso.";
+    }
+
+    // Guarda a resposta inteira (inclusive assinaturas internas do Gemini)
+    conversation.push({ role: "model", parts: candidate.content.parts });
+
+    const calls = candidate.content.parts.filter(p => p.functionCall);
+
+    if (calls.length === 0) {
+      const text = candidate.content.parts
+        .filter(p => p.text && !p.thought)
+        .map(p => p.text)
+        .join(" ")
+        .trim();
+      return text || "Pronto.";
+    }
+
+    const results = calls.map(({ functionCall }) => {
+      let result;
+      try {
+        result = { resultado: runTool(functionCall.name, functionCall.args || {}) };
+      } catch (error) {
+        result = { erro: String(error.message || error) };
+      }
+      const functionResponse = { name: functionCall.name, response: result };
+      if (functionCall.id) functionResponse.id = functionCall.id;
+      return { functionResponse };
+    });
+
+    conversation.push({ role: "user", parts: results });
+  }
+
+  return "Pronto.";
+}
+
+function explainError(error) {
+  switch (error && error.kind) {
+    case "key":
+      return "Minha chave de acesso não funcionou. Confira a chave na engrenagem.";
+    case "limit":
+      return "Atingi meu limite grátis por agora. Tente de novo daqui a pouco, ou amanhã cedo.";
+    case "offline":
+      return "Estou sem conexão com a internet no momento.";
+    default:
+      return "Tive um problema ao pensar na resposta. Tente de novo.";
+  }
+}
+
+// ======================================
+// PROCESSAR O QUE O USUÁRIO FALOU
+// ======================================
+
+async function processCommand(text) {
+  // Remove o nome dela do começo ("AtenAI, manda mensagem...")
+  const cleaned = text.replace(/^\s*(ei\s+|oi\s+)?aten\s?a\s?i[\s,.!:]*/i, "").trim();
+
+  if (!cleaned) {
     speak("Estou aqui. Como posso ajudar?");
     return;
   }
 
-  if (
-    command.includes("mostrar esfera") ||
-    command.includes("voltar esfera")
-  ) {
-    if (mode === "image") toggle();
-    speak("Voltando para o modo esfera.");
-    return;
+  thinking = true;
+  statusText.textContent = "THINKING";
+  voiceHint.textContent = "PENSANDO...";
+  caption.textContent = "“" + cleaned + "”";
+
+  try {
+    const answer = await askAI(cleaned);
+    speak(answer);
+  } catch (error) {
+    console.error(error);
+    // Descarta o turno com problema para não travar as próximas perguntas
+    conversation = [];
+    pendingUrl = null;
+    speak(explainError(error));
+  } finally {
+    thinking = false;
   }
-
-  if (
-    command.includes("mostrar imagem") ||
-    command.includes("aparecer") ||
-    command.includes("ativar imagem")
-  ) {
-    if (mode === "sphere" && imageReady) toggle();
-    speak("Ativando minha interface visual.");
-    return;
-  }
-
-  if (
-    command.includes("que horas") ||
-    command.includes("horario")
-  ) {
-    const now = new Date();
-    const time = now.toLocaleTimeString("pt-BR", {
-      hour: "2-digit",
-      minute: "2-digit"
-    });
-
-    speak("Agora são " + time);
-    return;
-  }
-
-  if (
-    command.includes("ola") ||
-    command.includes("oi") ||
-    command.includes("bom dia") ||
-    command.includes("boa tarde") ||
-    command.includes("boa noite")
-  ) {
-    speak("Olá! Estou pronta para ajudar.");
-    return;
-  }
-
-  if (
-    command.includes("quem e voce") ||
-    command.includes("seu nome")
-  ) {
-    speak("Eu sou a AtenAI, sua assistente pessoal.");
-    return;
-  }
-
-  speak(
-    "Recebi seu comando: " + text +
-    ". Ainda estou aprendendo. Minha inteligência artificial será conectada em uma próxima etapa."
-  );
 }
 
 // ======================================
@@ -695,6 +1032,8 @@ voiceButton.addEventListener("click", () => {
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
   }
+
+  unlockVoice();
 
   try {
     recognition.start();
